@@ -1,0 +1,13 @@
+name: restaurant_management
+publish_to: none
+environment:
+  sdk: '>=3.10.0 <4.0.0'
+workspace:
+  - packages/shared_models
+  - packages/shared_services
+  - packages/shared_widgets
+  - packages/shared_database
+  - packages/shared_theme
+  - apps/owner_app
+  - apps/staff_app
+

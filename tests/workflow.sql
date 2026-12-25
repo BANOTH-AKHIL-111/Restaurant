@@ -1,0 +1,78 @@
+-- Run as postgres on an isolated Supabase database. All fixture writes roll back.
+begin;
+do $test$
+declare owner_id uuid:=gen_random_uuid(); emp uuid; people jsonb:='{}'; job text; bid uuid; tbl uuid; curry menu_items; naan menu_items; extra menu_items;
+ ord jsonb; ticket jsonb; oid uuid; kid uuid; op uuid:=gen_random_uuid(); pay jsonb; bill1 jsonb; bill2 jsonb; task uuid; rejected boolean;
+begin
+ insert into auth.users(id,phone,phone_confirmed_at,raw_app_meta_data) values(owner_id,'919000000001',now(),'{}');
+ perform set_config('request.jwt.claim.sub',owner_id::text,true);
+ perform open_restaurant('Test Owner','Test Restaurant','owner@example.test');
+ select branch_id into strict bid from profiles where id=owner_id;
+ assert (select count(*)=30 from restaurant_tables where branch_id=bid);
+ assert (select count(*)=20 from menu_items where branch_id=bid);
+ foreach job in array array['manager','waiter','chef','cashier','cleaner','other'] loop
+   emp:=gen_random_uuid();
+   insert into auth.users(id,phone,phone_confirmed_at,raw_app_meta_data) values(emp,'91900'||lpad((random()*9999999)::int::text,7,'0'),now(),jsonb_build_object('staff',true,'inviter',auth.uid()));
+   perform register_employee(emp,initcap(job),job,job,current_date,true);
+   people:=jsonb_set(people,array[job],to_jsonb(emp));
+   update profiles set reset_required=false where id=emp;
+   if job='manager' then perform set_config('request.jwt.claim.sub',emp::text,true); end if;
+ end loop;
+ assert exists(select 1 from notifications where recipient_id=owner_id and message like '%added employees%');
+ for job in select jsonb_object_keys(people) loop
+   perform set_config('request.jwt.claim.sub',people->>job,true);
+   perform operate(gen_random_uuid(),'check_in','{}');
+   rejected:=false;
+   begin perform operate(gen_random_uuid(),'check_in','{}'); exception when unique_violation then rejected:=true; end;
+   assert rejected;
+ end loop;
+ select * into strict curry from menu_items where name='Chicken Curry' and branch_id=bid;
+ select * into strict naan from menu_items where name='Butter Naan' and branch_id=bid;
+ select * into strict extra from menu_items where name='Chicken 65' and branch_id=bid;
+ select id into tbl from restaurant_tables where number=5 and branch_id=bid;
+ perform set_config('request.jwt.claim.sub',people->>'waiter',true);
+ ord:=operate(op,'order',jsonb_build_object('kind','dine-in','table_id',tbl,'lines',jsonb_build_array(jsonb_build_object('id',curry.id,'quantity',1,'price',30000),jsonb_build_object('id',naan.id,'quantity',2,'price',5000))));
+ oid:=(ord->>'order_id')::uuid; kid:=(ord->>'ticket_id')::uuid;
+ rejected:=false; begin perform operate(gen_random_uuid(),'order',jsonb_build_object('kind','dine-in','table_id',tbl)); exception when others then rejected:=true; end; assert rejected;
+ perform set_config('request.jwt.claim.sub',people->>'chef',true);
+ perform operate(gen_random_uuid(),'ready',jsonb_build_object('order_id',oid,'ticket_id',kid));
+ perform set_config('request.jwt.claim.sub',people->>'waiter',true);
+ perform operate(gen_random_uuid(),'serve',jsonb_build_object('order_id',oid,'ticket_id',kid));
+ ticket:=operate(gen_random_uuid(),'add',jsonb_build_object('order_id',oid,'version',2,'lines',jsonb_build_array(jsonb_build_object('id',extra.id,'price',22000,'quantity',1))));
+ kid:=(ticket->>'ticket_id')::uuid;
+ assert (select count(*)=1 from kitchen_ticket_items where ticket_id=kid);
+ assert (select total=62000 and status='ongoing' from orders where id=oid);
+ perform set_config('request.jwt.claim.sub',people->>'chef',true);
+ perform operate(gen_random_uuid(),'start',jsonb_build_object('order_id',oid,'ticket_id',kid));
+ perform operate(gen_random_uuid(),'start',jsonb_build_object('order_id',oid,'ticket_id',kid));
+ assert (select status='preparing' from kitchen_tickets where id=kid);
+ perform operate(gen_random_uuid(),'ready',jsonb_build_object('order_id',oid,'ticket_id',kid));
+ perform operate(gen_random_uuid(),'start',jsonb_build_object('order_id',oid,'ticket_id',kid));
+ perform operate(gen_random_uuid(),'ready',jsonb_build_object('order_id',oid,'ticket_id',kid));
+ assert (select status='ready' from kitchen_tickets where id=kid);
+ assert (select count(*)=2 from notifications where branch_id=bid and recipient_id=(people->>'waiter')::uuid and message like 'Food ready%');
+ perform set_config('request.jwt.claim.sub',people->>'waiter',true);
+ perform operate(gen_random_uuid(),'serve',jsonb_build_object('order_id',oid,'ticket_id',kid));
+ rejected:=false; begin perform operate(gen_random_uuid(),'pay',jsonb_build_object('order_id',oid,'version',4,'cash',200,'online',0)); exception when others then rejected:=true; end; assert rejected;
+ pay:=jsonb_build_object('order_id',oid,'version',4,'cash',30000,'online',32000); op:=gen_random_uuid();
+ perform operate(op,'pay',pay); perform operate(op,'pay',pay);
+ assert (select count(*)=1 and sum(received)=62000 from payments where order_id=oid);
+ assert (select sum(amount)=30000 from payment_splits where branch_id=bid and method='cash');
+ assert (select sum(amount)=32000 from payment_splits where branch_id=bid and method='online');
+ perform set_config('request.jwt.claim.sub',people->>'cashier',true);
+ bill1:=operate(gen_random_uuid(),'bill',jsonb_build_object('order_id',oid)); bill2:=operate(gen_random_uuid(),'bill',jsonb_build_object('order_id',oid));
+ assert bill1=bill2;
+ select id into strict task from table_cleaning_tasks where order_id=oid;
+ perform set_config('request.jwt.claim.sub',people->>'cleaner',true);
+ perform operate(gen_random_uuid(),'clean_done',jsonb_build_object('id',task));
+ assert (select status='available' from restaurant_tables where id=tbl);
+ rejected:=false; begin perform manage('add_tables','{"count":1,"number":33,"seats":4}'); exception when others then rejected:=true; end; assert rejected;
+ perform set_config('request.jwt.claim.sub',people->>'manager',true);
+ perform manage('menu_items',to_jsonb(curry)||jsonb_build_object('previous',to_jsonb(curry),'price',35000));
+ assert exists(select 1 from notifications where recipient_id=owner_id and message like '%price from%');
+ assert (select price=30000 from order_items where order_id=oid and item_id=curry.id);
+ assert (select count(*)=1 from orders where branch_id=bid and status='completed');
+end $test$;
+select 'passed' as table_5_workflow;
+rollback;
+
